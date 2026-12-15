@@ -507,6 +507,9 @@ class RNVisionCameraView: UIView {
   
   // MARK: - Camera Control
   @objc func start() {
+    // Before the first layout there is no camera yet: the auto-start after setup is what starts it (again, if a stop()
+    // came first and cancelled it)
+    shouldAutoStart = true
     guard !isDeallocating, cameraView != nil else {
       return
     }
@@ -522,6 +525,9 @@ class RNVisionCameraView: UIView {
     guard !isDeallocating else {
       return
     }
+    // A stop() before the first layout cancels the auto-start that setup would run: without this, the camera started
+    // after setup anyway, behind the consumer's stop (the iOS twin of Android's posted mount start)
+    shouldAutoStart = false
 
     // Register this call's own notification up front — resolved exactly once below no
     // matter how the transition below plays out (I1: a consumer stop() must never go
