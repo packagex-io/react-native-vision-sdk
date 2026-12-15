@@ -463,6 +463,33 @@ class VisionCameraViewManager(private val appContext: ReactApplicationContext) :
     // mount" separately, per-view, so stop()'s hasStarted reset can never re-arm it.
     private val hasAutoStartedOnMount = java.util.WeakHashMap<VisionCameraView, Boolean>()
 
+    // The mount-time start below is posted (and, before attach, deferred to the attach), so JS can call stop()
+    // before it runs -- and the posted start would then start the camera behind that stop. Each stop() and drop
+    // bumps the view's generation; the posted start runs only if no stop came after it was scheduled.
+    private val startGeneration = java.util.WeakHashMap<VisionCameraView, Int>()
+
+    // Views whose mount start is scheduled and has not run yet
+    private val mountStartPending = java.util.WeakHashMap<VisionCameraView, Boolean>()
+
+    private fun generationOf(view: VisionCameraView): Int = startGeneration[view] ?: 0
+
+    // True when it cancelled a mount start that had not run: that camera never started
+    private fun cancelScheduledStart(view: VisionCameraView): Boolean {
+        startGeneration[view] = generationOf(view) + 1
+        return mountStartPending.remove(view) == true
+    }
+
+    // The posted mount start, skipped when a stop() (or the view's drop) came after it was scheduled
+    private fun startIfNotStopped(view: VisionCameraView, scheduledAt: Int) {
+        if (generationOf(view) != scheduledAt) {
+            Log.d(TAG, "Mount start skipped: stop() was called before it ran")
+            return
+        }
+        mountStartPending.remove(view)
+        Log.d(TAG, "Starting camera with view dimensions: ${view.width}x${view.height}")
+        view.startCamera()
+    }
+
     override fun onAfterUpdateTransaction(view: VisionCameraView) {
         super.onAfterUpdateTransaction(view)
 
@@ -487,22 +514,18 @@ class VisionCameraViewManager(private val appContext: ReactApplicationContext) :
             hasAutoStartedOnMount[view] = true
             hasStarted = true
             Log.d(TAG, "Starting camera for view id: ${view.id}")
+            val scheduledAt = generationOf(view)
+            mountStartPending[view] = true
 
             // Wait for view to be attached to window
             if (view.isAttachedToWindow) {
-                view.post {
-                    Log.d(TAG, "Starting camera with view dimensions: ${view.width}x${view.height}")
-                    view.startCamera()
-                }
+                view.post { startIfNotStopped(view, scheduledAt) }
             } else {
                 view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) {
                         Log.d(TAG, "View attached to window, starting camera")
                         view.removeOnAttachStateChangeListener(this)
-                        view.post {
-                            Log.d(TAG, "Starting camera with view dimensions: ${view.width}x${view.height}")
-                            view.startCamera()
-                        }
+                        view.post { startIfNotStopped(view, scheduledAt) }
                     }
 
                     override fun onViewDetachedFromWindow(v: View) {
@@ -516,6 +539,7 @@ class VisionCameraViewManager(private val appContext: ReactApplicationContext) :
     override fun onDropViewInstance(view: VisionCameraView) {
         super.onDropViewInstance(view)
         Log.d(TAG, "Dropping view instance with id: ${view.id}")
+        cancelScheduledStart(view)
 
         // Only reset if this is the currently active view
         if (visionCameraView == view) {
@@ -930,7 +954,10 @@ class VisionCameraViewManager(private val appContext: ReactApplicationContext) :
         // silently no-opped forever. Reproduced on-device: Stop then Start logs "start
         // called - camera already started or scheduled, ignoring" and the preview stays
         // black. Reset it here so a stop+start cycle actually restarts the camera.
-        val wasRunning = hasStarted || view.isCameraStarted()
+        // A mount start still posted must not start the camera after this stop; if it had not run, the camera
+        // never started, so no teardown will report this stop (emitted directly below)
+        val cancelledMountStart = cancelScheduledStart(view)
+        val wasRunning = (hasStarted && !cancelledMountStart) || view.isCameraStarted()
         hasStarted = false
         if (wasRunning) {
             // Camera is actually bound/scheduled — stopCamera() will drive the SDK's state
